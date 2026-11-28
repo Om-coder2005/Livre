@@ -6,6 +6,7 @@ interface MengToBookRendererProps {
   pdfDoc: pdfjsLib.PDFDocumentProxy;
   currentPage: number;
   onPageChange: (newPage: number) => void;
+  onNavigateDirection?: (dir: 'prev' | 'next') => void;
   zoom: number;
   loupeEnabled?: boolean;
   paperMode?: 'faithful' | 'printed';
@@ -15,6 +16,7 @@ export const MengToBookRenderer: React.FC<MengToBookRendererProps> = ({
   pdfDoc,
   currentPage,
   onPageChange,
+  onNavigateDirection,
   zoom,
   loupeEnabled = true,
   paperMode = 'faithful',
@@ -24,6 +26,14 @@ export const MengToBookRenderer: React.FC<MengToBookRendererProps> = ({
   const spreadServiceRef = useRef<SpreadRendererService | null>(null);
   const currentSpreadRef = useRef<number>(0);
   const isMobileRef = useRef<boolean>(window.innerWidth < 768);
+  const currentPageRef = useRef<number>(currentPage);
+  currentPageRef.current = currentPage;
+  const paperModeRef = useRef<'faithful' | 'printed'>(paperMode);
+  paperModeRef.current = paperMode;
+  const onPageChangeRef = useRef(onPageChange);
+  onPageChangeRef.current = onPageChange;
+  const onNavigateDirectionRef = useRef(onNavigateDirection);
+  onNavigateDirectionRef.current = onNavigateDirection;
 
   // Send message safely to iframe
   const postToIframe = useCallback((message: any) => {
@@ -60,11 +70,11 @@ export const MengToBookRenderer: React.FC<MengToBookRendererProps> = ({
     }
   }, [postToIframe]);
 
-  // Initialize SpreadRendererService and handle window resize
+  // Initialize SpreadRendererService and handle window resize (once per pdfDoc)
   useEffect(() => {
     const isMobile = window.innerWidth < 768;
     isMobileRef.current = isMobile;
-    const service = new SpreadRendererService(pdfDoc, isMobile, 8, handleSpreadEvicted, paperMode);
+    const service = new SpreadRendererService(pdfDoc, isMobile, 8, handleSpreadEvicted, paperModeRef.current);
     spreadServiceRef.current = service;
 
     let resizeTimer: NodeJS.Timeout | null = null;
@@ -74,7 +84,7 @@ export const MengToBookRenderer: React.FC<MengToBookRendererProps> = ({
         const newIsMobile = window.innerWidth < 768;
         if (spreadServiceRef.current && spreadServiceRef.current.setMobileMode(newIsMobile)) {
           isMobileRef.current = newIsMobile;
-          const newSpread = spreadServiceRef.current.getSpreadIndexForPage(currentPage);
+          const newSpread = spreadServiceRef.current.getSpreadIndexForPage(currentPageRef.current);
           currentSpreadRef.current = newSpread;
 
           postToIframe({
@@ -98,7 +108,7 @@ export const MengToBookRenderer: React.FC<MengToBookRendererProps> = ({
       service.destroy();
       spreadServiceRef.current = null;
     };
-  }, [pdfDoc, handleSpreadEvicted, postToIframe, sendSpreadToIframe, currentPage, paperMode]);
+  }, [pdfDoc, handleSpreadEvicted, postToIframe, sendSpreadToIframe]);
 
   // Handle messages from iframe
   useEffect(() => {
@@ -113,7 +123,8 @@ export const MengToBookRenderer: React.FC<MengToBookRendererProps> = ({
       switch (data.type) {
         case 'LIVRE_READY': {
           setIframeReady(true);
-          const initialSpread = service.getSpreadIndexForPage(currentPage);
+          const activePage = currentPageRef.current;
+          const initialSpread = service.getSpreadIndexForPage(activePage);
           currentSpreadRef.current = initialSpread;
 
           postToIframe({
@@ -126,7 +137,7 @@ export const MengToBookRenderer: React.FC<MengToBookRendererProps> = ({
 
           postToIframe({
             type: 'LIVRE_SET_PAPER_MODE',
-            mode: paperMode,
+            mode: paperModeRef.current,
           });
 
           await sendSpreadToIframe(initialSpread);
@@ -149,8 +160,8 @@ export const MengToBookRenderer: React.FC<MengToBookRendererProps> = ({
           const spreadIdx = data.currentSpread;
           currentSpreadRef.current = spreadIdx;
           const newPage = data.currentPageLeft;
-          if (newPage && newPage !== currentPage) {
-            onPageChange(newPage);
+          if (newPage && newPage !== currentPageRef.current) {
+            onPageChangeRef.current(newPage);
           }
 
           service.prefetchSpreads(spreadIdx, 2).then(() => {
@@ -171,12 +182,19 @@ export const MengToBookRenderer: React.FC<MengToBookRendererProps> = ({
           }
           break;
         }
+
+        case 'LIVRE_KEYDOWN': {
+          if (data.dir === 'prev' || data.dir === 'next') {
+            onNavigateDirectionRef.current?.(data.dir);
+          }
+          break;
+        }
       }
     };
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [currentPage, onPageChange, pdfDoc.numPages, postToIframe, sendSpreadToIframe]);
+  }, [pdfDoc.numPages, postToIframe, sendSpreadToIframe]);
 
   // Sync paperMode changes with service and iframe
   useEffect(() => {

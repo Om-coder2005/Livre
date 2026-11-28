@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useState, useRef, useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import * as pdfjsLib from 'pdfjs-dist';
 import {
@@ -12,9 +12,21 @@ import {
 } from '../persistence/indexedDB';
 import { LivreBook, BookProgress } from '../persistence/types';
 import UploadForm from './UploadForm';
-import { BookCard } from './BookCard';
-import { IconBooks, IconClose } from '../icons/Icons';
+import { BookshelfRow } from './BookshelfRow';
+import { BookshelfVolume } from './BookshelfVolume';
+import {
+  categorizeLibraryBooks,
+  filterAndSortBooks,
+  formatShortDate,
+  getBookReadingStatus,
+  shouldShowRecentlyAddedShelf,
+  LibraryFilterStatus,
+  LibrarySortBy,
+  LibraryViewMode,
+} from './libraryModel';
+import { IconBooks, IconClose, IconWarning } from '../icons/Icons';
 import { initPdfWorker } from '../pdf/pdfWorkerInit';
+import '../styles/library.css';
 
 initPdfWorker();
 
@@ -22,61 +34,89 @@ const LibraryPage: React.FC = () => {
   const [books, setBooks] = useState<LivreBook[]>([]);
   const [progressMap, setProgressMap] = useState<Record<string, BookProgress>>({});
   const [dbReady, setDbReady] = useState(false);
+  const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [thumbnailNotice, setThumbnailNotice] = useState<string | null>(null);
+
+  // Search, sort, filter & view state
   const [filterQuery, setFilterQuery] = useState('');
+  const [sortBy, setSortBy] = useState<LibrarySortBy>('recent');
+  const [filterStatus, setFilterStatus] = useState<LibraryFilterStatus>('all');
+  const [viewMode, setViewMode] = useState<LibraryViewMode>('shelves');
+  const [uploadExpanded, setUploadExpanded] = useState(false);
+
+  // Modals & cover generation tracking
   const [bookToDelete, setBookToDelete] = useState<LivreBook | null>(null);
   const [editingBook, setEditingBook] = useState<LivreBook | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [editAuthor, setEditAuthor] = useState('');
-  const [selectedBookId, setSelectedBookId] = useState<string | null>(null);
+  const [generatingCoverIds, setGeneratingCoverIds] = useState<Set<string>>(new Set());
   const failedCoversRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    initDB().then(() => setDbReady(true));
+    initDB()
+      .then(() => setDbReady(true))
+      .catch((err) => {
+        console.error('Failed to initialize IndexedDB:', err);
+        setLoadError('Could not open your local library storage.');
+        setIsLoading(false);
+      });
   }, []);
+
+  const loadBooksAndProgress = async () => {
+    try {
+      const [all, progress] = await Promise.all([getAllBooks(), getAllProgressMap()]);
+      setBooks(all);
+      setProgressMap(progress);
+      setLoadError(null);
+    } catch (err) {
+      console.error('Failed to load library:', err);
+      setLoadError('Unable to load your saved books.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
 
   useEffect(() => {
     if (!dbReady) return;
-    purgeCorruptedBooks().then((removed) => {
-      if (removed > 0) {
-        console.log(`Purged ${removed} corrupted book(s) from library.`);
-      }
-      loadBooksAndProgress();
-    });
+    purgeCorruptedBooks()
+      .then(() => loadBooksAndProgress())
+      .catch(() => loadBooksAndProgress());
   }, [dbReady]);
 
-  const loadBooksAndProgress = async () => {
-    const all = await getAllBooks();
-    const progress = await getAllProgressMap();
-    setBooks(all);
-    setProgressMap(progress);
-  };
-
-  // Lazily generate covers for books that don't have one yet
+  // Lazily generate covers only for books missing coverUrl
   useEffect(() => {
     if (books.length === 0) return;
-    const booksNeedingCover = books.filter((b) => !b.coverUrl && !failedCoversRef.current.has(b.id));
+    const booksNeedingCover = books.filter(
+      (b) => !b.coverUrl && !failedCoversRef.current.has(b.id)
+    );
     if (booksNeedingCover.length === 0) return;
 
     let isMounted = true;
+    setGeneratingCoverIds(new Set(booksNeedingCover.map((b) => b.id)));
+
     (async () => {
       for (const b of booksNeedingCover) {
         if (!isMounted) break;
         try {
           const buffer = await b.fileBlob.arrayBuffer();
           const copy = new Uint8Array(buffer).slice();
-          const loadingTask = pdfjsLib.getDocument({ data: copy });
+          const loadingTask = pdfjsLib.getDocument({
+            data: copy,
+            isEvalSupported: false,
+          });
           const pdf = await loadingTask.promise;
           const page1 = await pdf.getPage(1);
           const unscaled = page1.getViewport({ scale: 1.0 });
-          const scale = 240 / unscaled.width;
+          const scale = 240 / Math.max(1, unscaled.width);
           const viewport = page1.getViewport({ scale });
           const canvas = document.createElement('canvas');
-          canvas.width = Math.round(viewport.width);
-          canvas.height = Math.round(viewport.height);
+          canvas.width = Math.max(1, Math.round(viewport.width));
+          canvas.height = Math.max(1, Math.round(viewport.height));
           const ctx = canvas.getContext('2d');
           if (ctx) {
             await page1.render({ canvasContext: ctx, viewport }).promise;
-            const coverUrl = canvas.toDataURL('image/jpeg', 0.85);
+            const coverUrl = canvas.toDataURL('image/jpeg', 0.84);
             b.coverUrl = coverUrl;
             await updateBook(b);
             if (isMounted) {
@@ -85,10 +125,25 @@ const LibraryPage: React.FC = () => {
               );
             }
           }
+          canvas.width = 0;
+          canvas.height = 0;
           pdf.destroy();
         } catch (err) {
           failedCoversRef.current.add(b.id);
           console.warn(`Could not generate thumbnail for "${b.title}":`, err);
+          if (isMounted) {
+            setThumbnailNotice(
+              'Some PDF covers could not be previewed and are shown with typographic bindings.'
+            );
+          }
+        } finally {
+          if (isMounted) {
+            setGeneratingCoverIds((prev) => {
+              const next = new Set(prev);
+              next.delete(b.id);
+              return next;
+            });
+          }
         }
       }
     })();
@@ -101,6 +156,7 @@ const LibraryPage: React.FC = () => {
   const handleUpload = async (book: LivreBook) => {
     await addBook(book);
     await loadBooksAndProgress();
+    setUploadExpanded(false);
   };
 
   const requestDelete = (e: React.MouseEvent, book: LivreBook) => {
@@ -118,10 +174,6 @@ const LibraryPage: React.FC = () => {
     } catch (err) {
       console.error('Failed to delete book:', err);
     }
-  };
-
-  const cancelDelete = () => {
-    setBookToDelete(null);
   };
 
   const startEdit = (e: React.MouseEvent, book: LivreBook) => {
@@ -154,97 +206,373 @@ const LibraryPage: React.FC = () => {
     }
   };
 
-  const cancelEdit = () => {
-    setEditingBook(null);
-  };
+  const { continueReading, recentlyAdded, finishedVolumes } = useMemo(
+    () => categorizeLibraryBooks(books, progressMap),
+    [books, progressMap]
+  );
 
-  // Filter books by title or author
-  const filteredBooks = books.filter((b) => {
-    if (!filterQuery.trim()) return true;
-    const q = filterQuery.toLowerCase();
-    const matchTitle = b.title.toLowerCase().includes(q);
-    const matchAuthor = b.author?.toLowerCase().includes(q) ?? false;
-    return matchTitle || matchAuthor;
-  });
+  const filteredBooks = useMemo(
+    () =>
+      filterAndSortBooks(books, progressMap, {
+        query: filterQuery,
+        sortBy,
+        filterStatus,
+      }),
+    [books, progressMap, filterQuery, sortBy, filterStatus]
+  );
+
+  const isFiltering =
+    Boolean(filterQuery.trim()) || filterStatus !== 'all' || sortBy !== 'recent';
+  const showCuratedShelves = viewMode === 'shelves' && !isFiltering;
+  const featuredBook = continueReading[0] ?? null;
+  const featuredStatus = featuredBook
+    ? getBookReadingStatus(featuredBook, progressMap[featuredBook.id])
+    : null;
 
   return (
-    <div className="library-page">
-      <div className="library-top-bar">
-        <Link to="/" className="library-back-link" title="Return to upload landing page">
-          ← The Reading Room
-        </Link>
-        <span className="library-volume-count">
-          {books.length} {books.length === 1 ? 'Volume' : 'Volumes'} in Bookshelf
-        </span>
-      </div>
+    <div className="library-room-page">
+      {/* A. Top Editorial Navigation */}
+      <header className="library-nav">
+        <div className="library-nav-inner">
+          <div className="library-nav-left">
+            <Link to="/" className="library-wordmark">
+              Livre
+            </Link>
+            <Link to="/" className="library-nav-link">
+              Reading Room
+            </Link>
+            <span className="library-nav-link active" aria-current="page">
+              Library
+            </span>
+          </div>
 
-      <header className="library-header">
-        <h1 className="library-title">Your Library</h1>
-        <p className="library-subtitle">Personal Bound Volumes & Manuscripts</p>
+          <div className="library-nav-right">
+            <span className="library-nav-count">
+              {books.length} {books.length === 1 ? 'Volume' : 'Volumes'}
+            </span>
+            <button
+              type="button"
+              className="library-add-btn"
+              onClick={() => setUploadExpanded((v) => !v)}
+              aria-expanded={uploadExpanded || books.length === 0}
+            >
+              <span>+ Add PDF</span>
+            </button>
+          </div>
+        </div>
       </header>
 
-      <UploadForm onUpload={handleUpload} />
-
-      {/* Filter Bar when 3+ books exist */}
-      {books.length > 2 && (
-        <div className="library-filter-wrap">
-          <input
-            type="text"
-            value={filterQuery}
-            onChange={(e) => setFilterQuery(e.target.value)}
-            placeholder="Search your library by title or author…"
-            className="library-filter-input"
-            aria-label="Filter books"
-          />
-          {filterQuery && (
-            <button
-              className="library-filter-clear"
-              onClick={() => setFilterQuery('')}
-              title="Clear search"
-            >
-              <IconClose size={12} />
-            </button>
-          )}
-        </div>
-      )}
-
-      <section className="bookshelf">
-        {books.length === 0 ? (
-          <div className="empty-shelf">
-            <span className="empty-shelf-icon"><IconBooks size={42} /></span>
-            <p className="empty-shelf-title">Your bookshelf is quiet.</p>
-            <p className="empty-shelf-sub">
-              Upload a PDF above to experience it as a tactile, bound physical volume.
+      <main className="library-container">
+        {/* B. Library Introduction */}
+        <section className="library-intro">
+          <div>
+            <h1 className="library-heading">Your Library</h1>
+            <p className="library-subheading">
+              A personal collection of books, manuscripts &amp; ideas.
             </p>
           </div>
-        ) : filteredBooks.length === 0 ? (
-          <div className="empty-shelf">
-            <p>No volumes match "{filterQuery}".</p>
+        </section>
+
+        {/* Compact Upload Panel (always open when empty, toggleable otherwise) */}
+        {(uploadExpanded || (!isLoading && books.length === 0)) && (
+          <div className="library-upload-drawer">
+            <UploadForm onUpload={handleUpload} />
+          </div>
+        )}
+
+        {loadError && (
+          <div className="upload-status-banner error" role="alert" style={{ marginTop: '1rem' }}>
+            <span className="status-indicator"><IconWarning size={16} /></span>
+            <span>{loadError}</span>
+          </div>
+        )}
+
+        {thumbnailNotice && (
+          <div className="upload-status-banner" role="status" style={{ marginTop: '0.85rem' }}>
+            <span>{thumbnailNotice}</span>
+          </div>
+        )}
+
+        {/* Loading State */}
+        {isLoading ? (
+          <div className="library-loading-state" aria-busy="true">
+            <p>Arranging your bookshelf…</p>
+          </div>
+        ) : books.length === 0 ? (
+          /* Empty Library State */
+          <div className="library-empty-state">
+            <IconBooks size={40} />
+            <h2 className="library-empty-title">Your bookshelf awaits its first volume</h2>
+            <p className="library-empty-sub">
+              Drop a PDF above to add it to your personal reading room. Covers, chapters, and reading progress stay privately in your browser.
+            </p>
           </div>
         ) : (
-          <div className="book-grid dashboard-book-grid">
-            {filteredBooks.map((book, idx) => {
-              const activeSelectedId = selectedBookId || (filteredBooks.length > 0 ? filteredBooks[0].id : null);
-              return (
-                <BookCard
-                  key={book.id}
-                  book={book}
-                  progress={progressMap[book.id]}
-                  themeIndex={idx}
-                  isSelected={book.id === activeSelectedId}
-                  onSelect={() => setSelectedBookId(book.id)}
+          <>
+            {/* C. Continue Reading Featured Section */}
+            {showCuratedShelves && featuredBook && featuredStatus && (
+              <section className="continue-section" aria-label="Continue Reading">
+                <div className="section-eyebrow-row">
+                  <h2 className="section-eyebrow">Continue Reading</h2>
+                </div>
+
+                <div
+                  className={`continue-grid ${continueReading.length === 1 ? 'single' : ''}`}
+                >
+                  <article className="continue-featured-card">
+                    <Link
+                      to={`/reader/${featuredBook.id}`}
+                      className="continue-cover-link"
+                      title={`Continue reading "${featuredBook.title}"`}
+                    >
+                      <div className="volume-cover-casing">
+                        {featuredBook.coverUrl ? (
+                          <img
+                            src={featuredBook.coverUrl}
+                            alt={`Cover of ${featuredBook.title}`}
+                            className="volume-cover-img"
+                          />
+                        ) : (
+                          <div className="volume-fallback-cloth" style={{ padding: '0.75rem', background: '#1B382B', color: '#FBF7EF', minHeight: '148px' }}>
+                            <span className="volume-fallback-title">{featuredBook.title}</span>
+                          </div>
+                        )}
+                        <div className="volume-spine-crease" aria-hidden="true" />
+                      </div>
+                    </Link>
+
+                    <div className="continue-info">
+                      <h3 className="continue-title">{featuredBook.title}</h3>
+                      {featuredBook.author && (
+                        <span className="continue-author">{featuredBook.author}</span>
+                      )}
+
+                      <div className="continue-progress-meta">
+                        <span>
+                          Page {featuredStatus.lastPage} of {featuredBook.pageCount} ({featuredStatus.percent}%)
+                        </span>
+                        {featuredStatus.lastReadAt && (
+                          <span>· Last read {formatShortDate(featuredStatus.lastReadAt)}</span>
+                        )}
+                      </div>
+
+                      <div className="volume-progress-track" style={{ maxWidth: '280px' }}>
+                        <div
+                          className="volume-progress-fill"
+                          style={{ width: `${featuredStatus.percent}%` }}
+                        />
+                      </div>
+
+                      <div className="continue-actions">
+                        <Link to={`/reader/${featuredBook.id}`} className="continue-cta">
+                          Continue Reading →
+                        </Link>
+                      </div>
+                    </div>
+                  </article>
+
+                  {continueReading.length > 1 && (
+                    <div className="continue-secondary-list">
+                      {continueReading.slice(1, 4).map((b) => {
+                        const st = getBookReadingStatus(b, progressMap[b.id]);
+                        return (
+                          <Link
+                            key={b.id}
+                            to={`/reader/${b.id}`}
+                            className="continue-mini-card"
+                          >
+                            <div className="continue-mini-thumb">
+                              <div className="volume-cover-casing">
+                                {b.coverUrl ? (
+                                  <img src={b.coverUrl} alt="" className="volume-cover-img" />
+                                ) : (
+                                  <div style={{ height: '58px', background: '#1B382B' }} />
+                                )}
+                              </div>
+                            </div>
+                            <div className="continue-mini-text">
+                              <span className="continue-mini-title">{b.title}</span>
+                              <span className="continue-mini-sub">
+                                Page {st.lastPage} of {b.pageCount} · {st.percent}%
+                              </span>
+                            </div>
+                          </Link>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </section>
+            )}
+
+            {/* G. Search, Sort, Filter & View Controls */}
+            <div className="library-controls-bar" role="region" aria-label="Library controls">
+              <div className="controls-left">
+                <div className="library-search-wrap">
+                  <input
+                    type="text"
+                    value={filterQuery}
+                    onChange={(e) => setFilterQuery(e.target.value)}
+                    placeholder="Search by title or author…"
+                    className="library-search-input"
+                    aria-label="Search library"
+                  />
+                  {filterQuery && (
+                    <button
+                      type="button"
+                      className="library-search-clear"
+                      onClick={() => setFilterQuery('')}
+                      aria-label="Clear search"
+                    >
+                      <IconClose size={12} />
+                    </button>
+                  )}
+                </div>
+
+                <div className="filter-pills" role="group" aria-label="Filter by reading status">
+                  {(
+                    [
+                      ['all', 'All'],
+                      ['reading', 'Reading'],
+                      ['unread', 'Unread'],
+                      ['finished', 'Finished'],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      className={`filter-pill-btn ${filterStatus === val ? 'active' : ''}`}
+                      onClick={() => setFilterStatus(val)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="controls-right">
+                <select
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as LibrarySortBy)}
+                  className="library-sort-select"
+                  aria-label="Sort books"
+                >
+                  <option value="recent">Recently Added</option>
+                  <option value="title">Title (A–Z)</option>
+                  <option value="progress">Reading Progress</option>
+                </select>
+
+                <div className="view-mode-segmented" role="group" aria-label="Library view mode">
+                  <button
+                    type="button"
+                    className={`view-seg-btn ${viewMode === 'shelves' ? 'active' : ''}`}
+                    onClick={() => setViewMode('shelves')}
+                  >
+                    Shelves
+                  </button>
+                  <button
+                    type="button"
+                    className={`view-seg-btn ${viewMode === 'grid' ? 'active' : ''}`}
+                    onClick={() => setViewMode('grid')}
+                  >
+                    Grid
+                  </button>
+                  <button
+                    type="button"
+                    className={`view-seg-btn ${viewMode === 'list' ? 'active' : ''}`}
+                    onClick={() => setViewMode('list')}
+                  >
+                    List
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Curated Horizontal Bookshelves vs Filtered/Grid/List */}
+            {showCuratedShelves ? (
+              <>
+                <BookshelfRow
+                  title="Your Bookshelf"
+                  subtitle="Complete collection"
+                  books={books}
+                  progressMap={progressMap}
+                  generatingIds={generatingCoverIds}
+                  onViewAll={books.length > 5 ? () => setViewMode('grid') : undefined}
                   onEdit={startEdit}
                   onDelete={requestDelete}
                 />
-              );
-            })}
-          </div>
+
+                {shouldShowRecentlyAddedShelf(books) && (
+                  <BookshelfRow
+                    title="Recently Added"
+                    subtitle="Newest manuscripts"
+                    books={recentlyAdded}
+                    progressMap={progressMap}
+                    showAddedDate
+                    generatingIds={generatingCoverIds}
+                    onEdit={startEdit}
+                    onDelete={requestDelete}
+                  />
+                )}
+
+                {finishedVolumes.length > 0 && (
+                  <BookshelfRow
+                    title="Finished Volumes"
+                    subtitle="Completed readings"
+                    books={finishedVolumes}
+                    progressMap={progressMap}
+                    quiet
+                    generatingIds={generatingCoverIds}
+                    onEdit={startEdit}
+                    onDelete={requestDelete}
+                  />
+                )}
+              </>
+            ) : filteredBooks.length === 0 ? (
+              <div className="library-empty-state">
+                <h2 className="library-empty-title">No matching volumes</h2>
+                <p className="library-empty-sub">
+                  Try clearing your search or switching status filters.
+                </p>
+              </div>
+            ) : viewMode === 'list' ? (
+              <div className="library-volumes-list">
+                {filteredBooks.map((book) => (
+                  <BookshelfVolume
+                    key={book.id}
+                    book={book}
+                    progress={progressMap[book.id]}
+                    variant="list"
+                    showAddedDate
+                    isGeneratingCover={!book.coverUrl && generatingCoverIds.has(book.id)}
+                    onEdit={startEdit}
+                    onDelete={requestDelete}
+                  />
+                ))}
+              </div>
+            ) : (
+              <div className="library-volumes-grid">
+                {filteredBooks.map((book) => (
+                  <BookshelfVolume
+                    key={book.id}
+                    book={book}
+                    progress={progressMap[book.id]}
+                    variant="shelf"
+                    showAddedDate
+                    isGeneratingCover={!book.coverUrl && generatingCoverIds.has(book.id)}
+                    onEdit={startEdit}
+                    onDelete={requestDelete}
+                  />
+                ))}
+              </div>
+            )}
+          </>
         )}
-      </section>
+      </main>
 
       {/* Edit Book Details Modal */}
       {editingBook && (
-        <div className="modal-backdrop" onClick={cancelEdit}>
+        <div className="modal-backdrop" onClick={() => setEditingBook(null)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <h3 className="modal-title">Edit Volume Details</h3>
             <form onSubmit={saveEdit} className="edit-form">
@@ -274,7 +602,11 @@ const LibraryPage: React.FC = () => {
               </div>
 
               <div className="modal-actions">
-                <button type="button" className="modal-btn cancel" onClick={cancelEdit}>
+                <button
+                  type="button"
+                  className="modal-btn cancel"
+                  onClick={() => setEditingBook(null)}
+                >
                   Cancel
                 </button>
                 <button type="submit" className="modal-btn confirm-primary">
@@ -288,7 +620,7 @@ const LibraryPage: React.FC = () => {
 
       {/* Confirmation Modal for Safe Deletion */}
       {bookToDelete && (
-        <div className="modal-backdrop" onClick={cancelDelete}>
+        <div className="modal-backdrop" onClick={() => setBookToDelete(null)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <h3 className="modal-title">Remove Volume</h3>
             <p className="modal-desc">
@@ -296,10 +628,14 @@ const LibraryPage: React.FC = () => {
               All saved reading progress and bookmarks will be deleted.
             </p>
             <div className="modal-actions">
-              <button className="modal-btn cancel" onClick={cancelDelete}>
+              <button
+                type="button"
+                className="modal-btn cancel"
+                onClick={() => setBookToDelete(null)}
+              >
                 Cancel
               </button>
-              <button className="modal-btn confirm" onClick={confirmDelete}>
+              <button type="button" className="modal-btn confirm" onClick={confirmDelete}>
                 Remove Book
               </button>
             </div>

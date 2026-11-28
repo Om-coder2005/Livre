@@ -13,6 +13,8 @@ import {
 } from '../persistence/indexedDB';
 import { LivreBook, BookBookmark } from '../persistence/types';
 import { MengToBookRenderer } from './MengToBookRenderer';
+import { BookPresentation, BookPresentationHandle } from './presentation/BookPresentation';
+import { BookLayoutEngine, PresentationMode } from './engine/BookLayoutEngine';
 import { ReadingSidebar, SidebarTab } from './ReadingSidebar';
 import { extractTableOfContents, TocItem, findActiveTocItem } from './tocService';
 import { DocumentSearchService, SearchResult, SearchMatch } from './searchService';
@@ -94,8 +96,16 @@ const ReaderPage: React.FC = () => {
   const [pageInput, setPageInput] = useState('1');
   const [scrubberValue, setScrubberValue] = useState(1);
   const [zoom, setZoom] = useState(1.0);
-  const [loupeOn, setLoupeOn] = useState(true);
+  const [loupeOn, setLoupeOn] = useState(false);
   const [viewMode, setViewMode] = useState<'book' | 'flat'>('book');
+  const [useNativeBook, setUseNativeBook] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('livre_native_book') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const [bookLayoutMode, setBookLayoutMode] = useState<PresentationMode>('desktop-spread');
   // Paper Treatment Mode: 'faithful' (Mode A - default) vs 'printed' (Mode B)
   const [paperMode, setPaperMode] = useState<'faithful' | 'printed'>(() => {
     try {
@@ -126,6 +136,7 @@ const ReaderPage: React.FC = () => {
 
   // Refs
   const containerRef = useRef<HTMLDivElement>(null);
+  const bookPresentationRef = useRef<BookPresentationHandle>(null);
   const cacheRef = useRef<PageCache>(new PageCache(5));
   const renderTaskRef = useRef<pdfjsLib.RenderTask | null>(null);
   const loadingTaskRef = useRef<pdfjsLib.PDFDocumentLoadingTask | null>(null);
@@ -171,6 +182,11 @@ const ReaderPage: React.FC = () => {
           return;
         }
 
+        if (pdf.numPages <= 0) {
+          pdf.destroy();
+          throw new Error('This PDF document contains no pages.');
+        }
+
         setPdfDoc(pdf);
         setPageCount(pdf.numPages);
         searchServiceRef.current = new DocumentSearchService(pdf);
@@ -185,9 +201,9 @@ const ReaderPage: React.FC = () => {
           if (!cancelled) setBookmarks(bms);
         });
 
-        // Restore reading progress
+        // Restore reading progress (clamped to valid 1-based page range)
         const saved = await getProgress(bookId);
-        const startPage = saved?.lastPage ?? 1;
+        const startPage = Math.max(1, Math.min(pdf.numPages, saved?.lastPage ?? 1));
         setCurrentPage(startPage);
         setPageInput(String(startPage));
         setScrubberValue(startPage);
@@ -196,7 +212,13 @@ const ReaderPage: React.FC = () => {
       } catch (e: any) {
         if (!cancelled) {
           console.error(e);
-          setError(e.message || 'Failed to load PDF document.');
+          let userMsg = e?.message || 'Failed to load PDF document.';
+          if (e?.name === 'PasswordException') {
+            userMsg = 'This PDF is password-protected and cannot be opened in Livre.';
+          } else if (e?.name === 'InvalidPDFException') {
+            userMsg = 'This PDF file appears to be corrupted or invalid.';
+          }
+          setError(userMsg);
           setLoading(false);
         }
       }
@@ -359,8 +381,48 @@ const ReaderPage: React.FC = () => {
   }, [currentPage, zoom, pdfDoc, renderFlatPage, viewMode, paperMode]);
 
   /* ---- Navigation Handlers ---- */
-  const goPrev = () => setCurrentPage((p) => Math.max(1, p - 1));
-  const goNext = () => setCurrentPage((p) => Math.min(pageCount, p + 1));
+  const canUseNativeSpreadNav = viewMode === 'book' && useNativeBook && pageCount > 0;
+  const prevPageTarget = canUseNativeSpreadNav
+    ? BookLayoutEngine.getPrevPageTarget(currentPage, pageCount, bookLayoutMode)
+    : currentPage > 1
+      ? currentPage - 1
+      : null;
+  const nextPageTarget = canUseNativeSpreadNav
+    ? BookLayoutEngine.getNextPageTarget(currentPage, pageCount, bookLayoutMode)
+    : currentPage < pageCount
+      ? currentPage + 1
+      : null;
+
+  const goPrev = useCallback(() => {
+    if (viewMode === 'book' && useNativeBook && bookLayoutMode === 'desktop-spread' && bookPresentationRef.current) {
+      bookPresentationRef.current.turn('prev');
+      return;
+    }
+    setCurrentPage((p) => {
+      if (viewMode === 'book' && useNativeBook && pageCount > 0) {
+        return BookLayoutEngine.getPrevPageTarget(p, pageCount, bookLayoutMode) ?? p;
+      }
+      return Math.max(1, p - 1);
+    });
+  }, [viewMode, useNativeBook, pageCount, bookLayoutMode]);
+
+  const goNext = useCallback(() => {
+    if (viewMode === 'book' && useNativeBook && bookLayoutMode === 'desktop-spread' && bookPresentationRef.current) {
+      bookPresentationRef.current.turn('next');
+      return;
+    }
+    setCurrentPage((p) => {
+      if (viewMode === 'book' && useNativeBook && pageCount > 0) {
+        return BookLayoutEngine.getNextPageTarget(p, pageCount, bookLayoutMode) ?? p;
+      }
+      return Math.min(pageCount, p + 1);
+    });
+  }, [viewMode, useNativeBook, pageCount, bookLayoutMode]);
+
+  const jumpToPageDirect = useCallback((targetPage: number) => {
+    bookPresentationRef.current?.cancelTurn();
+    setCurrentPage(targetPage);
+  }, []);
 
   const handlePageInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setPageInput(e.target.value);
@@ -370,7 +432,7 @@ const ReaderPage: React.FC = () => {
     e.preventDefault();
     const num = parseInt(pageInput, 10);
     if (!isNaN(num) && num >= 1 && num <= pageCount) {
-      setCurrentPage(num);
+      jumpToPageDirect(num);
     } else {
       setPageInput(String(currentPage));
     }
@@ -388,7 +450,7 @@ const ReaderPage: React.FC = () => {
     }
 
     scrubberDebounceTimerRef.current = setTimeout(() => {
-      setCurrentPage(val);
+      jumpToPageDirect(val);
     }, 120);
   };
 
@@ -443,7 +505,7 @@ const ReaderPage: React.FC = () => {
       setActiveMatchIndex(0);
 
       if (result.matches.length > 0) {
-        setCurrentPage(result.matches[0].pageNum);
+        jumpToPageDirect(result.matches[0].pageNum);
       }
     } catch (err) {
       console.error('Search failed:', err);
@@ -454,21 +516,21 @@ const ReaderPage: React.FC = () => {
 
   const handleSelectMatch = (match: SearchMatch) => {
     setActiveMatchIndex(match.matchIndex);
-    setCurrentPage(match.pageNum);
+    jumpToPageDirect(match.pageNum);
   };
 
   const handleNextMatch = () => {
     if (!searchResult || searchResult.matches.length === 0) return;
     const nextIdx = (activeMatchIndex + 1) % searchResult.matches.length;
     setActiveMatchIndex(nextIdx);
-    setCurrentPage(searchResult.matches[nextIdx].pageNum);
+    jumpToPageDirect(searchResult.matches[nextIdx].pageNum);
   };
 
   const handlePrevMatch = () => {
     if (!searchResult || searchResult.matches.length === 0) return;
     const prevIdx = (activeMatchIndex - 1 + searchResult.matches.length) % searchResult.matches.length;
     setActiveMatchIndex(prevIdx);
-    setCurrentPage(searchResult.matches[prevIdx].pageNum);
+    jumpToPageDirect(searchResult.matches[prevIdx].pageNum);
   };
 
   // Fullscreen State
@@ -509,10 +571,19 @@ const ReaderPage: React.FC = () => {
   };
 
   /* ---- Keyboard Shortcuts ---- */
+  const toggleBookmarkRef = useRef(handleToggleBookmarkCurrentPage);
+  toggleBookmarkRef.current = handleToggleBookmarkCurrentPage;
+
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      const isInput = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+      const isInput = Boolean(
+        target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable)
+      );
 
       if (e.key === 'Escape') {
         if (appearanceOpen || settingsOpen) {
@@ -536,11 +607,12 @@ const ReaderPage: React.FC = () => {
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
         e.preventDefault();
-        handleToggleBookmarkCurrentPage();
+        toggleBookmarkRef.current();
         return;
       }
 
       if (isInput) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
 
       if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
         e.preventDefault();
@@ -553,7 +625,7 @@ const ReaderPage: React.FC = () => {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  });
+  }, [goPrev, goNext, appearanceOpen, settingsOpen, sidebarOpen]);
 
   if (loading) {
     return (
@@ -724,16 +796,35 @@ const ReaderPage: React.FC = () => {
                   <div className="mode-options-grid">
                     <button
                       type="button"
-                      className={`mode-option-btn ${viewMode === 'book' ? 'selected' : ''}`}
+                      className={`mode-option-btn ${viewMode === 'book' && useNativeBook ? 'selected' : ''}`}
                       onClick={() => {
                         setViewMode('book');
+                        setUseNativeBook(true);
+                        try { localStorage.setItem('livre_native_book', 'true'); } catch {}
                         setAppearanceOpen(false);
                       }}
                     >
                       <span className="option-icon"><IconOpenBook size={20} /></span>
                       <div className="option-text">
-                        <strong>3D Physical Book</strong>
-                        <small>Interactive 18-strip page turns</small>
+                        <strong>Adaptive Book</strong>
+                        <small>Native two-page &amp; mobile layout</small>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      className={`mode-option-btn ${viewMode === 'book' && !useNativeBook ? 'selected' : ''}`}
+                      onClick={() => {
+                        setViewMode('book');
+                        setUseNativeBook(false);
+                        try { localStorage.setItem('livre_native_book', 'false'); } catch {}
+                        setAppearanceOpen(false);
+                      }}
+                    >
+                      <span className="option-icon"><IconOpenBook size={20} /></span>
+                      <div className="option-text">
+                        <strong>Classic 3D Book</strong>
+                        <small>Legacy iframe curl renderer</small>
                       </div>
                     </button>
 
@@ -865,7 +956,7 @@ const ReaderPage: React.FC = () => {
           tocItems={tocItems}
           currentPage={currentPage}
           onNavigateToPage={(p) => {
-            setCurrentPage(p);
+            jumpToPageDirect(p);
             if (window.innerWidth < 768) setSidebarOpen(false);
           }}
           bookmarks={bookmarks}
@@ -886,14 +977,28 @@ const ReaderPage: React.FC = () => {
 
         <main className="reader-stage-container">
           {viewMode === 'book' ? (
-            <MengToBookRenderer
-              pdfDoc={pdfDoc}
-              currentPage={currentPage}
-              onPageChange={setCurrentPage}
-              zoom={zoom}
-              loupeEnabled={loupeOn}
-              paperMode={paperMode}
-            />
+            useNativeBook ? (
+              <BookPresentation
+                ref={bookPresentationRef}
+                pdfDoc={pdfDoc}
+                currentPage={currentPage}
+                onPageChange={setCurrentPage}
+                onLayoutModeChange={setBookLayoutMode}
+                zoom={zoom}
+                paperMode={paperMode}
+                loupeEnabled={loupeOn}
+              />
+            ) : (
+              <MengToBookRenderer
+                pdfDoc={pdfDoc}
+                currentPage={currentPage}
+                onPageChange={setCurrentPage}
+                onNavigateDirection={(dir) => (dir === 'next' ? goNext() : goPrev())}
+                zoom={zoom}
+                loupeEnabled={loupeOn}
+                paperMode={paperMode}
+              />
+            )
           ) : (
             <div className={`reader-viewport ${paperMode === 'printed' ? 'paper-mode-printed' : 'paper-mode-faithful'}`}>
               <div ref={containerRef} className="page-container" />
@@ -917,7 +1022,7 @@ const ReaderPage: React.FC = () => {
           <button
             className="bottom-nav-btn"
             onClick={goPrev}
-            disabled={currentPage <= 1}
+            disabled={prevPageTarget === null}
             title="Previous page (Left arrow)"
           >
             ‹ Prev
@@ -938,7 +1043,7 @@ const ReaderPage: React.FC = () => {
           <button
             className="bottom-nav-btn"
             onClick={goNext}
-            disabled={currentPage >= pageCount}
+            disabled={nextPageTarget === null}
             title="Next page (Right arrow)"
           >
             Next ›
